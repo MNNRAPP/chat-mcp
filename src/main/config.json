@@ -1,10 +1,9 @@
 {
     "mcpServers": {
         "everything": {
-            "command": "npx",
+            "command": "node",
             "args": [
-                "-y",
-                "@modelcontextprotocol/server-everything"
+                "node_modules/@modelcontextprotocol/server-everything/dist/index.js"
             ]
         }
     }
