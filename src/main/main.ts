@@ -1,5 +1,5 @@
 // main.ts
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, shell, IpcMainInvokeEvent } from 'electron';
 import {
   Client, McpServersConfig,
   ListToolsResultSchema, CallToolResultSchema,
@@ -12,7 +12,7 @@ import notifier from 'node-notifier';
 
 import path from 'path';
 import { dirname } from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { readFileSync } from 'fs';
 
 let appPath;
@@ -34,6 +34,57 @@ const __dirname = dirname(__filename);
 
 const preloadPath = path.resolve(__dirname, '..', 'preload', 'preload.js');
 const indexPath = path.resolve(__dirname, '..', 'renderer', 'index.html');
+const indexUrl = pathToFileURL(indexPath);
+
+const trustedWebContents = new Set<number>();
+
+function isAppPage(url: string | undefined): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'file:'
+      && parsed.host === indexUrl.host
+      && decodeURIComponent(parsed.pathname) === decodeURIComponent(indexUrl.pathname);
+  } catch {
+    return false;
+  }
+}
+
+// The MCP bridge is only for the app's own top-level page in a window we created.
+function isTrustedSender(event: IpcMainInvokeEvent): boolean {
+  const frame = event.senderFrame;
+  return trustedWebContents.has(event.sender.id)
+    && !!frame
+    && frame === event.sender.mainFrame
+    && isAppPage(frame.url);
+}
+
+function openExternally(url: string) {
+  try {
+    const { protocol } = new URL(url);
+    if (protocol === 'http:' || protocol === 'https:') {
+      shell.openExternal(url).catch((error) => console.error('Failed to open external link:', error));
+    }
+  } catch {
+    // Not a valid URL; ignore.
+  }
+}
+
+app.on('web-contents-created', (_event, contents) => {
+  contents.on('will-navigate', (navEvent, url) => {
+    if (isAppPage(url)) return;
+    navEvent.preventDefault();
+    openExternally(url);
+  });
+  contents.on('will-redirect', (navEvent, url) => {
+    if (!isAppPage(url)) navEvent.preventDefault();
+  });
+  contents.setWindowOpenHandler(({ url }) => {
+    openExternally(url);
+    return { action: 'deny' };
+  });
+  contents.on('will-attach-webview', (attachEvent) => attachEvent.preventDefault());
+});
 
 interface ClientObj {
   name: string;
@@ -118,6 +169,10 @@ async function createWindow() {
     }
   });
 
+  const contentsId = mainWindow.webContents.id;
+  trustedWebContents.add(contentsId);
+  mainWindow.webContents.once('destroyed', () => trustedWebContents.delete(contentsId));
+
   mainWindow.loadFile(indexPath);
 
   // You can uncomment the following line to enable DevTools permanently.
@@ -134,7 +189,10 @@ app.whenReady().then(async () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 
-  ipcMain.handle('list-clients', () => {
+  ipcMain.handle('list-clients', (event) => {
+    if (!isTrustedSender(event)) {
+      throw new Error('Unauthorized sender');
+    }
     return features;
   });
 
@@ -149,6 +207,9 @@ app.whenReady().then(async () => {
       const eventName = `${name}-${method}`;
       console.log(`IPC Main ${eventName}`);
       ipcMain.handle(eventName, async (event, params) => {
+        if (!isTrustedSender(event)) {
+          throw new Error('Unauthorized sender');
+        }
         return await manageRequests(client, `${method}`, schema, params);
       });
       return eventName;
