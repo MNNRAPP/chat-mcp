@@ -100,7 +100,8 @@
     <script src="https://cdn.jsdelivr.org/npm/md-editor-v3/lib/umd/index.js"></script>
 
     <!-- Lottie -->
-    <script src="https://cdn.jsdelivr.org/npm/lottie-web/build/player/lottie.min.js"></script>
+    <script src="https://cdn.jsdelivr.org/npm/lottie-web@5.13.0/build/player/lottie.min.js"></script>
+    <script src="./lottie-animation.js"></script>
     <!-- Docx mammoth -->
     <script src="https://cdn.jsdelivr.org/npm/mammoth/mammoth.browser.js"></script>
 
@@ -2328,12 +2329,15 @@
                 };
 
                 const initLottie = () => {
+                    if (typeof lottie === 'undefined' || !window.EMPTY_STATE_ANIMATION) return;
                     lottie.loadAnimation({
                         container: document.getElementById('lottie'), // the dom element that will contain the animation
                         renderer: 'svg',
                         loop: true,
                         autoplay: true,
-                        path: 'https://gcore.jsdelivr.net/gh/AI-QL/chat-ui/lottie.json' // the path to the animation json
+                        animationData: window.EMPTY_STATE_ANIMATION,
+                        // Lottie runs animation expressions with eval inside this page
+                        rendererSettings: { runExpressions: false }
                     });
                 };
 
