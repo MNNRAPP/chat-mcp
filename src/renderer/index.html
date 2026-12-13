@@ -1698,15 +1698,23 @@
                     },
                 });
 
+                // Tool-call rounds allowed per user message before the turn is ended
+                const MAX_TOOL_ROUNDS = 10;
+
                 const useMessageStore = defineStore("messageStore", {
                     state: () => ({
                         userMessage: "",
                         conversation: [],
                         images: [],
                         base64: '',
-                        generating: false
+                        generating: false,
+                        turn: 0
                     }),
                     actions: {
+                        beginTurn() {
+                            this.turn += 1;
+                            return this.turn;
+                        },
                         init() {
                             if (this.conversation.length === 0) {
                                 snackbarStore.showWarningMessage('$vuetify.dataIterator.snackbar.addfail')
@@ -1716,6 +1724,7 @@
                             }
                         },
                         stop() {
+                            this.turn += 1;
                             this.generating = false;
                             snackbarStore.showInfoMessage('$vuetify.dataIterator.snackbar.stopped')
                         },
@@ -1742,7 +1751,7 @@
                             // when role == "user" is found，drop followings
                             if (index >= 0) {
                                 this.conversation.splice(index + 1);;
-                                this.startInference();
+                                this.startInference(this.beginTurn());
                             }
                         },
                         sendMessage() {
@@ -1764,7 +1773,7 @@
                                     historyStore.init(this.conversation)
                                 }
 
-                                this.startInference();
+                                this.startInference(this.beginTurn());
                             }
                         },
                         applyPrompt: async function (fetchedPrompt) {
@@ -1773,14 +1782,20 @@
                             this.conversation = messages
 
                         },
-                        startInference: async function () {
+                        startInference: async function (turn, round = 0) {
                             this.clear();
-                            await createCompletion(this.conversation);
-                            await this.postToolCall()
+                            const reply = await createCompletion(this.conversation);
+                            if (!reply) {
+                                return
+                            }
+                            if (turn !== this.turn) {
+                                delete reply.tool_calls
+                                return
+                            }
+                            await this.postToolCall(reply, turn, round)
                         },
-                        postToolCall: async function () {
-                            const last = this.conversation.at(-1)
-                            if (!last || !last.tool_calls) {
+                        postToolCall: async function (last, turn, round) {
+                            if (!last.tool_calls) {
                                 return
                             }
                             if (last.tool_calls.length == 0) {
@@ -1790,49 +1805,63 @@
                             if (Object.keys(last.tool_calls[0]).length === 0) {
                                 delete last.tool_calls
                                 return
-                            } else {
-                                let tool_called = false
-                                console.log(last.tool_calls)
+                            }
+                            if (round >= MAX_TOOL_ROUNDS) {
+                                delete last.tool_calls
+                                snackbarStore.showWarningMessage('$vuetify.dataIterator.snackbar.toolRoundLimit')
+                                return
+                            }
 
-                                const callNextTool = async (toolCalls, index) => {
-                                    if (index >= toolCalls.length) {
-                                        return;
-                                    }
+                            let tool_called = false
+                            const answered = new Set()
+                            const toolCalls = [...last.tool_calls]
+                            console.log(toolCalls)
 
-                                    const tool_call = toolCalls[index];
+                            for (const tool_call of toolCalls) {
+                                if (turn !== this.turn) {
+                                    break
+                                }
+                                try {
+                                    const result = await mcpStore.callTool(
+                                        tool_call.function.name,
+                                        tool_call.function.arguments
+                                    );
 
-                                    try {
-                                        const result = await mcpStore.callTool(
-                                            tool_call.function.name,
-                                            tool_call.function.arguments
-                                        );
+                                    console.log(result)
 
-                                        console.log(result)
-
-                                        if (result.content) {
-                                            this.contentConvert(result.content, tool_call.id).forEach(item => {
-                                                this.conversation.push(item);
-                                            });
-                                            tool_called = true;
-                                        }
-
-                                        await callNextTool(toolCalls, index + 1);
-                                    } catch (error) {
-                                        const result = mcpStore.packReturn(`Error calling tool: ${error}`)
-                                        this.conversation.push({
-                                            role: "tool",
-                                            content: result.content,
-                                            tool_call_id: tool_call.id
+                                    if (result.content) {
+                                        this.contentConvert(result.content, tool_call.id).forEach(item => {
+                                            this.conversation.push(item);
                                         });
+                                        answered.add(tool_call.id)
                                         tool_called = true;
                                     }
-                                };
-
-                                await callNextTool(last.tool_calls, 0);
-
-                                if (tool_called) {
-                                    this.startInference()
+                                } catch (error) {
+                                    const result = mcpStore.packReturn(`Error calling tool: ${error}`)
+                                    this.conversation.push({
+                                        role: "tool",
+                                        content: result.content,
+                                        tool_call_id: tool_call.id
+                                    });
+                                    answered.add(tool_call.id)
+                                    tool_called = true;
+                                    break
                                 }
+                            }
+
+                            if (turn !== this.turn) {
+                                // Keep only the calls that have a tool reply so the history stays valid
+                                const kept = last.tool_calls.filter(tool_call => answered.has(tool_call.id))
+                                if (kept.length > 0) {
+                                    last.tool_calls = kept
+                                } else {
+                                    delete last.tool_calls
+                                }
+                                return
+                            }
+
+                            if (tool_called) {
+                                await this.startInference(turn, round + 1)
                             }
                         },
                         contentConvert: function (content, toolCallId) {
@@ -2028,6 +2057,7 @@
                         return newConversation;
                     }, []);
                     // const conversation = rawconversation
+                    let reply
                     try {
                         messageStore.generating = true
                         // Create a completion (axios is not used here because it does not support streaming)
@@ -2108,16 +2138,18 @@
                             tool_calls: [],
                             role: "assistant",
                         });
+                        reply = messageStore.conversation.at(-1)
 
                         let buffer = ''
 
                         // Read the stream
-                        await read(reader, messageStore.conversation.at(-1), buffer, chatbotStore.stream);
+                        await read(reader, reply, buffer, chatbotStore.stream);
                     } catch (error) {
                         snackbarStore.showErrorMessage(error.message);
                     } finally {
                         messageStore.generating = false
                     }
+                    return reply
                 };
 
                 const read = async (
@@ -2498,6 +2530,7 @@
                             addnew: 'Added new session.',
                             addfail: 'Already in a fresh session.',
                             stopped: 'Generating stopped.',
+                            toolRoundLimit: 'Stopped: too many tool calls in one reply.',
                             parseStreamFail: 'Cannot read the stream.',
                             parseConfigFail: 'Cannot parse the config file.',
                             copied: 'Copied to clipboard.'
@@ -2534,6 +2567,7 @@
                             addnew: 'Aggiunta nuova sessione.',
                             addfail: 'Già in una nuova sessione.',
                             stopped: 'Generazione interrotta.',
+                            toolRoundLimit: 'Interrotto: troppe chiamate di strumenti in una risposta.',
                             parseStreamFail: 'Impossibile leggere il flusso.',
                             parseConfigFail: 'Impossibile analizzare il file di configurazione.',
                             copied: 'Copiato negli appunti.'
@@ -2561,6 +2595,7 @@
                             addnew: '新しいセッションが追加されました',
                             addfail: 'すでに最新のセッションに参加しています',
                             stopped: 'ビルドを停止します',
+                            toolRoundLimit: 'ツール呼び出しが多すぎるため停止しました',
                             parseStreamFail: 'データフローを解決できませんでした',
                             parseConfigFail: '設定ファイルを解決できません',
                             copied: 'クリップボードにコピーされました'
@@ -2590,6 +2625,7 @@
                             addnew: 'En ny session har lagts till.',
                             addfail: 'Redan i en ny session.',
                             stopped: 'Genereringen har stoppats.',
+                            toolRoundLimit: 'Stoppad: för många verktygsanrop i ett svar.',
                             parseStreamFail: 'Det går inte att läsa strömmen.',
                             parseConfigFail: 'Det går inte att parsa konfigurationsfilen.',
                             copied: 'Kopierad till urklipp.'
@@ -2636,6 +2672,7 @@
                             addnew: '已添加新会话',
                             addfail: '已处于最新会话',
                             stopped: '停止生成',
+                            toolRoundLimit: '工具调用次数过多，已停止',
                             parseStreamFail: '无法解析数据流',
                             parseConfigFail: '无法解析配置文件',
                             copied: '已复制到剪切板'
