@@ -2028,6 +2028,8 @@
                         return newConversation;
                     }, []);
                     // const conversation = rawconversation
+                    let reader;
+                    const abortController = new AbortController();
                     try {
                         messageStore.generating = true
                         // Create a completion (axios is not used here because it does not support streaming)
@@ -2073,6 +2075,7 @@
                             headers: headers,
                             method: chatbotStore.method,
                             body: JSON.stringify(body),
+                            signal: abortController.signal,
                         };
 
                         const completion = await fetch(
@@ -2084,11 +2087,16 @@
 
                         // Handle errors
                         if (!completion.ok) {
-                            const errorData = await completion.json();
-                            console.log(errorData.error?.message);
-                            if (errorData.error?.message)
+                            let errorData = {};
+                            try {
+                                errorData = JSON.parse(await readBoundedText(completion, MAX_ERROR_BODY_BYTES));
+                            } catch (e) {
+                                console.log(e);
+                            }
+                            console.log(errorData?.error?.message);
+                            if (errorData?.error?.message)
                                 snackbarStore.showErrorMessage(`${completion.status}: ${errorData.error.message}`);
-                            else if (errorData.detail[0]?.msg)
+                            else if (errorData?.detail?.[0]?.msg)
                                 snackbarStore.showErrorMessage(`${completion.status}${(" - " + errorData.detail[0]?.loc + ":") || ":"} ${errorData.detail[0]?.msg}`);
                             else
                                 snackbarStore.showErrorMessage(`${completion.status}: ${completion.statusText}`);
@@ -2096,7 +2104,7 @@
                         }
 
                         // Create a reader
-                        const reader = completion.body?.getReader();
+                        reader = completion.body?.getReader();
                         if (!reader) {
                             snackbarStore.showErrorMessage('$vuetify.dataIterator.snackbar.parseStreamFail');
                         }
@@ -2109,43 +2117,111 @@
                             role: "assistant",
                         });
 
-                        let buffer = ''
-
                         // Read the stream
-                        await read(reader, messageStore.conversation.at(-1), buffer, chatbotStore.stream);
+                        await read(reader, messageStore.conversation.at(-1), chatbotStore.stream);
                     } catch (error) {
-                        snackbarStore.showErrorMessage(error.message);
+                        if (error instanceof ReplyTooLargeError) {
+                            snackbarStore.showErrorMessage('$vuetify.dataIterator.snackbar.replyTooLarge');
+                        } else {
+                            snackbarStore.showErrorMessage(error.message);
+                        }
                     } finally {
+                        // Closes the connection so the endpoint cannot keep pushing bytes
+                        abortController.abort();
                         messageStore.generating = false
                     }
+                };
+
+                // One completion must not be able to grow renderer memory without bound,
+                // whatever the configured endpoint sends.
+                const MAX_REPLY_CHARS = 1000000;
+                const MAX_REPLY_TOOL_CALLS = 128;
+                const MAX_STREAM_BYTES = 64 * 1024 * 1024;
+                const MAX_BODY_BYTES = 2 * 1024 * 1024;
+                const MAX_ERROR_BODY_BYTES = 64 * 1024;
+
+                class ReplyTooLargeError extends Error {
+                    constructor() {
+                        super('Reply exceeded the size limit.');
+                        this.name = 'ReplyTooLargeError';
+                    }
+                }
+
+                const chargeReply = (budget, chars) => {
+                    budget.chars += chars;
+                    if (budget.chars > MAX_REPLY_CHARS) {
+                        throw new ReplyTooLargeError();
+                    }
+                };
+
+                const readBoundedText = async (response, maxBytes) => {
+                    const reader = response.body?.getReader();
+                    if (!reader) {
+                        return '';
+                    }
+                    const decoder = new TextDecoder();
+                    let text = '';
+                    let bytes = 0;
+                    try {
+                        while (true) {
+                            const { done, value } = await reader.read();
+                            if (done) {
+                                break;
+                            }
+                            bytes += value.byteLength;
+                            if (bytes > maxBytes) {
+                                throw new ReplyTooLargeError();
+                            }
+                            text += decoder.decode(value, { stream: true });
+                        }
+                    } finally {
+                        reader.cancel().catch(() => { });
+                    }
+                    return text + decoder.decode();
                 };
 
                 const read = async (
                     reader,
                     target,
-                    buffer,
                     stream
                 ) => {
                     // TextDecoder is a built-in object that allows you to convert a stream of bytes into a string
                     const decoder = new TextDecoder();
-                    // Destructure the value returned by reader.read()
-                    const { done, value } = await reader.read();
+                    const budget = { chars: 0, bytes: 0 };
+                    let buffer = '';
 
-                    // If the stream is done reading, release the lock on the reader
-                    if (done || !messageStore.generating) {
-                        messageStore.generating = false;
-                        return reader.releaseLock();
-                    }
-                    // Convert the stream of bytes into a string
-                    const chunks = decoder.decode(value);
+                    while (true) {
+                        // Destructure the value returned by reader.read()
+                        const { done, value } = await reader.read();
 
-                    if (stream) {
+                        // If the stream is done reading, release the lock on the reader
+                        if (done || !messageStore.generating) {
+                            break;
+                        }
+
+                        budget.bytes += value.byteLength;
+                        if (budget.bytes > (stream ? MAX_STREAM_BYTES : MAX_BODY_BYTES)) {
+                            throw new ReplyTooLargeError();
+                        }
+
+                        // Convert the stream of bytes into a string
+                        const chunks = decoder.decode(value, { stream: true });
+
+                        if (!stream) {
+                            // Parse a non-streaming body once it is complete
+                            buffer += chunks;
+                            continue;
+                        }
+
                         // Split stream
                         let parts = chunks.split('\n')
 
                         if (parts.length === 1) {
                             buffer += parts[0]
-                            return read(reader, target, buffer, stream);
+                            if (budget.chars + buffer.length > MAX_REPLY_CHARS) {
+                                throw new ReplyTooLargeError();
+                            }
+                            continue;
                         }
 
                         if (buffer.length > 0) {
@@ -2173,61 +2249,80 @@
                                 } else if (content === "[DONE]") {
                                     return
                                 }
-                                parseJson(content, target)
+                                parseJson(content, target, budget)
                             })
 
-                    } else {
-                        parseJson(chunks, target)
+                        if (budget.chars + buffer.length > MAX_REPLY_CHARS) {
+                            throw new ReplyTooLargeError();
+                        }
                     }
 
-                    // Repeat the process
-                    return read(reader, target, buffer, stream);
+                    if (!stream && messageStore.generating) {
+                        buffer += decoder.decode();
+                        if (buffer.length > 0) {
+                            parseJson(buffer, target, budget);
+                        }
+                    }
+
+                    messageStore.generating = false;
+                    return reader.releaseLock();
                 };
 
-                const parseJson = (content, target) => {
+                const parseJson = (content, target, budget) => {
+                    let parsed;
                     try {
-                        const parsed = JSON.parse(content)
-                        // const choice = 
-                        parseChoices(parsed, target)
-                        // parseChoice(choice, target)
+                        parsed = JSON.parse(content)
                     } catch (e) {
-                        console.log(e, content)
-                        parseChoice(content, target)
+                        console.log(e, content.length)
+                        parseChoice(content, target, budget)
+                        return
+                    }
+                    try {
+                        parseChoices(parsed, target, budget)
+                    } catch (e) {
+                        if (e instanceof ReplyTooLargeError) {
+                            throw e;
+                        }
+                        console.log(e, content.length)
+                        parseChoice(content, target, budget)
                     }
                 };
 
-                const parseChoices = (parsed, target) => {
+                const parseChoices = (parsed, target, budget) => {
                     if ('choices' in parsed) {
                         return parsed.choices.map((choice) => {
                             const content = choice.delta || choice.message
-                            return parseChoice(content, target)
+                            return parseChoice(content, target, budget)
                         })
                     } else if ('response' in parsed) {
-                        return parseChoice(parsed.response, target)
+                        return parseChoice(parsed.response, target, budget)
                     } else {
-                        return parseChoice(parsed, target)
+                        return parseChoice(parsed, target, budget)
                     }
                 };
 
-                const parseChoice = (choice, target) => {
+                const parseChoice = (choice, target, budget) => {
                     if (choice) {
                         if (target.role == 'assistant') {
                             if (typeof choice === 'string') {
+                                chargeReply(budget, choice.length);
                                 target.content += choice;
                             } else {
                                 if (typeof choice.content === 'string') {
+                                    chargeReply(budget, choice.content.length);
                                     target.content += choice.content;
                                 }
                                 if (typeof choice.reasoning_content === 'string') {
+                                    chargeReply(budget, choice.reasoning_content.length);
                                     target.reasoning_content += choice.reasoning_content;
                                 }
                             }
-                            parseTool(choice.tool_calls, target)
+                            parseTool(choice.tool_calls, target, budget)
                         }
                     }
                 };
 
-                const parseTool = (tools, target) => {
+                const parseTool = (tools, target, budget) => {
                     if (tools) {
                         tools.map((tool) => {
                             const lastTool = target.tool_calls.at(-1)
@@ -2238,6 +2333,7 @@
                                     if (source[key] === null) {
                                         continue;
                                     }
+                                    chargeReply(budget, String(source[key]).length);
                                     if (lastTool.function[key]) {
                                         lastTool.function[key] += source[key];
                                     } else {
@@ -2246,6 +2342,10 @@
                                 }
 
                             } else {
+                                if (target.tool_calls.length >= MAX_REPLY_TOOL_CALLS) {
+                                    throw new ReplyTooLargeError();
+                                }
+                                chargeReply(budget, JSON.stringify(tool).length);
                                 target.tool_calls.push(tool)
                             }
                         })
@@ -2499,6 +2599,7 @@
                             addfail: 'Already in a fresh session.',
                             stopped: 'Generating stopped.',
                             parseStreamFail: 'Cannot read the stream.',
+                            replyTooLarge: 'The reply was too large and has been cut off.',
                             parseConfigFail: 'Cannot parse the config file.',
                             copied: 'Copied to clipboard.'
                         }
@@ -2535,6 +2636,7 @@
                             addfail: 'Già in una nuova sessione.',
                             stopped: 'Generazione interrotta.',
                             parseStreamFail: 'Impossibile leggere il flusso.',
+                            replyTooLarge: 'La risposta era troppo grande ed è stata troncata.',
                             parseConfigFail: 'Impossibile analizzare il file di configurazione.',
                             copied: 'Copiato negli appunti.'
                         }
@@ -2562,6 +2664,7 @@
                             addfail: 'すでに最新のセッションに参加しています',
                             stopped: 'ビルドを停止します',
                             parseStreamFail: 'データフローを解決できませんでした',
+                            replyTooLarge: '応答が大きすぎるため途中で打ち切りました',
                             parseConfigFail: '設定ファイルを解決できません',
                             copied: 'クリップボードにコピーされました'
                         }
@@ -2591,6 +2694,7 @@
                             addfail: 'Redan i en ny session.',
                             stopped: 'Genereringen har stoppats.',
                             parseStreamFail: 'Det går inte att läsa strömmen.',
+                            replyTooLarge: 'Svaret var för stort och har avbrutits.',
                             parseConfigFail: 'Det går inte att parsa konfigurationsfilen.',
                             copied: 'Kopierad till urklipp.'
                         }
@@ -2637,6 +2741,7 @@
                             addfail: '已处于最新会话',
                             stopped: '停止生成',
                             parseStreamFail: '无法解析数据流',
+                            replyTooLarge: '回复过大，已被截断',
                             parseConfigFail: '无法解析配置文件',
                             copied: '已复制到剪切板'
                         }
